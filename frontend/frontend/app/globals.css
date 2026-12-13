@@ -1,0 +1,21 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--ff-cairo);
+  --font-poppins: var(--ff-poppins);
+}
+
+body {
+  background: #f8fafc;
+  color: #0f172a;
+  font-family: var(--ff-cairo), sans-serif;
+}
+
+/* Latin copy reads better in Poppins, the font already used for numbers */
+html[lang="en"] body {
+  font-family: var(--ff-poppins), sans-serif;
+}
+
+button:not(:disabled) {
+  cursor: pointer;
+}
