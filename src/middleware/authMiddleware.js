@@ -15,9 +15,13 @@ const authenticateToken = (req, res, next) => {
 };
 
 // Restricts access to specific roles
-const authorizeRoles = (...allowedRoles) => (req, res, next) =>
-  allowedRoles.includes(req.user.role)
-    ? next()
-    : res.status(403).json({ error: 'غير مسموح بالدخول إلى لوحة المشرف' });
+const authorizeRoles = (...allowedRoles) => (req, res, next) => {
+  const userRole = req.user.role;
+  if (allowedRoles.includes(userRole)) {
+    return next();
+  }
+  // Allow SUPERVISOR if they are part of the allowedRoles (already covered)
+  return res.status(403).json({ error: 'غير مسموح بالدخول إلى هذه اللوحة' });
+};
 
 module.exports = { JWT_SECRET, authenticateToken, authorizeRoles };

@@ -685,6 +685,9 @@ export default function AdminPage() {
               <Link href="/analytics" className="rounded-2xl px-4 py-2 font-medium text-[#475569] transition hover:bg-white">
                 {t("common.reports")}
               </Link>
+              <Link href="/admin/forwards" className="rounded-2xl px-4 py-2 font-medium text-[#475569] transition hover:bg-white">
+                التحويلات
+              </Link>
             </nav>
           </div>
 

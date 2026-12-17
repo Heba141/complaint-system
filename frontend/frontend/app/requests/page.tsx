@@ -93,6 +93,17 @@ function RequestCard({ ticket, onOpenChat }: { ticket: Ticket; onOpenChat: (t: T
             <span>💬</span>
             <span>محادثة مباشرة</span>
           </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              window.location.href = `/requests/${ticket.id}`;
+            }}
+            className="flex items-center gap-1.5 rounded-full bg-[#0c3b84] px-3 py-1 text-xs font-bold text-white shadow-sm transition hover:brightness-110"
+          >
+            <span>تتبع ومحادثة المشرف</span>
+          </button>
           <span className="flex items-center gap-1 text-xs font-bold text-[#0284c7]">
             {t("requests.track")}
             <Icon

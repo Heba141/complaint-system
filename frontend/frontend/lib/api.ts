@@ -71,16 +71,16 @@ export const FACULTIES = [
 ];
 
 export function getSession(): Session | null {
-  const raw = localStorage.getItem("session") ?? sessionStorage.getItem("session");
+  const raw = sessionStorage.getItem("session") ?? sessionStorage.getItem("session");
   return raw ? JSON.parse(raw) : null;
 }
 
 export function saveSession(session: Session, remember: boolean) {
-  (remember ? localStorage : sessionStorage).setItem("session", JSON.stringify(session));
+  (remember ? sessionStorage : sessionStorage).setItem("session", JSON.stringify(session));
 }
 
 export function clearSession() {
-  localStorage.removeItem("session");
+  sessionStorage.removeItem("session");
   sessionStorage.removeItem("session");
 }
 

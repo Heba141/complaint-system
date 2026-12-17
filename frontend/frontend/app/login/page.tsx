@@ -33,7 +33,7 @@ export default function LoginPage() {
         json: { identifier: form.get("identifier"), password: form.get("password") },
       });
       saveSession(session, form.get("remember") === "on");
-      router.push(homeFor(session.role));
+      if (session.role === "SUPERVISOR") { sessionStorage.setItem("token", session.token); router.push("/supervisor"); } else { router.push(homeFor(session.role)); }
     } catch (err) {
       setError((err as Error).message);
       setLoading(false);

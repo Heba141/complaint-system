@@ -127,8 +127,25 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(401).json({ error: 'بيانات تسجيل الدخول غير صحيحة' });
     }
 
-    const token = jwt.sign({ userId: user.id, role: user.role }, JWT_SECRET, { expiresIn: '1d' });
-    return res.json({ message: 'تم تسجيل الدخول بنجاح', token, role: user.role, fullName: user.fullName });
+    const token = jwt.sign(
+      { 
+        userId: user.id, 
+        role: user.role,
+        orgUnitId: user.orgUnitId,
+        hierarchyLevel: user.hierarchyLevel
+      }, 
+      JWT_SECRET, 
+      { expiresIn: '1d' }
+    );
+    return res.json({ 
+      message: 'تم تسجيل الدخول بنجاح', 
+      token, 
+      role: user.role, 
+      fullName: user.fullName,
+      orgUnitId: user.orgUnitId,
+      hierarchyLevel: user.hierarchyLevel,
+      positionTitle: user.positionTitle
+    });
   } catch (error) {
     console.error("Login Error:", error);
     return res.status(500).json({ error: 'خطأ في عملية تسجيل الدخول' });
@@ -137,7 +154,7 @@ app.post('/api/auth/login', async (req, res) => {
 
 app.get('/api/auth/me', authenticateToken, async (req, res) => {
   try {
-    const userId = req.user.userId || req.user.id;
+    const userId = req.user.userId || (req.user.userId ?? req.user.id);
 
     const user = await prisma.user.findUnique({
       where: { id: userId },
@@ -149,6 +166,9 @@ app.get('/api/auth/me', authenticateToken, async (req, res) => {
         faculty: true,
         phone: true,
         role: true,
+        orgUnitId: true,
+        hierarchyLevel: true,
+        positionTitle: true,
         createdAt: true
       }
     });
@@ -178,7 +198,7 @@ app.post('/api/requests', authenticateToken, upload.array('attachments', 5), asy
     }
 
     const data = {
-      userId: req.user.userId || req.user.id,
+      userId: req.user.userId || (req.user.userId ?? req.user.id),
       requestType,
       department,
       details,
@@ -447,6 +467,538 @@ app.delete('/api/admin/meetings/:id', ...adminOnly, route(async (req, res) => {
   const { count } = await prisma.meeting.deleteMany({ where: { id: Number(req.params.id) || 0 } });
   count ? res.status(204).end() : notFound(res);
 }));
+
+// ==========================================
+// 4. ORG UNIT & SUPERVISOR MANAGEMENT
+// ==========================================
+
+app.get('/api/org/units', authenticateToken, route(async (req, res) => {
+  const units = await prisma.orgUnit.findMany({
+    include: { parent: true, children: true }
+  });
+  res.json(units);
+}));
+
+app.post('/api/org/units', ...adminOnly, route(async (req, res) => {
+  const { name, type, parentId } = req.body;
+  const unit = await prisma.orgUnit.create({
+    data: { name, type, parentId: parentId ? Number(parentId) : null }
+  });
+  res.status(201).json(unit);
+}));
+
+app.patch('/api/org/units/:id', ...adminOnly, route(async (req, res) => {
+  const { name, type, parentId } = req.body;
+  const unit = await prisma.orgUnit.update({
+    where: { id: Number(req.params.id) },
+    data: { name, type, parentId: parentId ? Number(parentId) : null }
+  });
+  res.json(unit);
+}));
+
+app.delete('/api/org/units/:id', ...adminOnly, route(async (req, res) => {
+  await prisma.orgUnit.delete({ where: { id: Number(req.params.id) } });
+  res.status(204).end();
+}));
+
+app.get('/api/org/supervisors', authenticateToken, route(async (req, res) => {
+  const supervisors = await prisma.user.findMany({
+    where: { role: 'SUPERVISOR' },
+    include: { orgUnit: true }
+  });
+  res.json(supervisors);
+}));
+
+app.post('/api/org/supervisors', ...adminOnly, route(async (req, res) => {
+  const { fullName, email, password, orgUnitId, positionTitle, hierarchyLevel, universityId, faculty } = req.body;
+  if (!fullName || !email || !password) return res.status(400).json({ error: 'الاسم والبريد الإلكتروني وكلمة المرور مطلوبة' });
+  const passwordHash = await bcrypt.hash(password, 10);
+  const supervisor = await prisma.user.create({
+    data: {
+      fullName,
+      email,
+      passwordHash,
+      universityId: universityId || ('SUP-' + Date.now()),
+      faculty: faculty || 'الإدارة',
+      role: 'SUPERVISOR',
+      orgUnitId: orgUnitId ? Number(orgUnitId) : null,
+      positionTitle: positionTitle || null,
+      hierarchyLevel: hierarchyLevel !== undefined ? Number(hierarchyLevel) : 1
+    }
+  });
+  res.status(201).json(supervisor);
+}));
+
+app.patch('/api/org/supervisors/:id', ...adminOnly, route(async (req, res) => {
+  const { fullName, orgUnitId, positionTitle, hierarchyLevel } = req.body;
+  const supervisor = await prisma.user.update({
+    where: { id: Number(req.params.id) },
+    data: {
+      ...(fullName !== undefined && { fullName }),
+      ...(orgUnitId !== undefined && { orgUnitId: orgUnitId ? Number(orgUnitId) : null }),
+      ...(positionTitle !== undefined && { positionTitle }),
+      ...(hierarchyLevel !== undefined && { hierarchyLevel: Number(hierarchyLevel) })
+    }
+  });
+  res.json(supervisor);
+}));
+
+app.delete('/api/org/supervisors/:id', ...adminOnly, route(async (req, res) => {
+  await prisma.user.delete({ where: { id: Number(req.params.id) } });
+  res.status(204).end();
+}));
+
+// ==========================================
+// 5. FORWARDING WORKFLOW
+// ==========================================
+
+app.post('/api/requests/:id/forward', authenticateToken, authorizeRoles('SYSADMIN', 'SUPERVISOR'), route(async (req, res) => {
+  const requestId = Number(req.params.id);
+  const { toSupervisorId, durationMinutes, note } = req.body;
+  
+  const request = await prisma.request.findUnique({ where: { id: requestId } });
+  if (!request) return res.status(404).json({ error: 'الطلب غير موجود' });
+
+  const forward = await prisma.forwardingRecord.create({
+    data: {
+      requestId,
+      fromSupervisorId: req.user.userId,
+      toSupervisorId: Number(toSupervisorId),
+      durationMinutes: Number(durationMinutes) || 1440,
+      note,
+      status: 'PENDING_ACCEPTANCE'
+    }
+  });
+
+  // Create notification for the receiver
+  await prisma.notification.create({
+    data: {
+      userId: Number(toSupervisorId),
+      title: 'طلب تحويل جديد',
+      message: `تم تحويل الطلب #${request.referenceCode} إليك.`,
+      type: 'FORWARD_PENDING',
+      requestId
+    }
+  });
+
+  // Log activity
+  await prisma.activityLog.create({
+    data: {
+      requestId,
+      actorId: req.user.userId,
+      action: 'FORWARDED',
+      details: `تم تحويل الطلب إلى المشرف #${toSupervisorId}`
+    }
+  });
+
+  res.status(201).json(forward);
+}));
+
+app.post('/api/forwards/:id/accept', authenticateToken, authorizeRoles('SUPERVISOR'), route(async (req, res) => {
+  const forwardId = Number(req.params.id);
+  const forward = await prisma.forwardingRecord.findUnique({ 
+    where: { id: forwardId },
+    include: { request: true }
+  });
+  
+  if (!forward || forward.toSupervisorId !== req.user.userId) {
+    return res.status(404).json({ error: 'سجل التحويل غير موجود أو غير مصرح لك' });
+  }
+
+  const acceptedAt = new Date();
+  const deadlineAt = new Date(acceptedAt.getTime() + forward.durationMinutes * 60000);
+
+  const updatedForward = await prisma.forwardingRecord.update({
+    where: { id: forwardId },
+    data: {
+      status: 'ACCEPTED',
+      acceptedAt,
+      deadlineAt
+    }
+  });
+
+  await prisma.notification.create({
+    data: {
+      userId: forward.fromSupervisorId,
+      title: 'تم قبول التحويل',
+      message: `المشرف قبل تحويل الطلب #${forward.request.referenceCode}.`,
+      type: 'FORWARD_ACCEPTED',
+      requestId: forward.requestId
+    }
+  });
+
+    await prisma.request.update({
+    where: { id: forward.requestId },
+    data: {
+      responsibleSupervisorId: (req.user.userId ?? req.user.id),
+      responsibleAcceptedAt: new Date(),
+      currentStage: 'ACCEPTED',
+    },
+  });
+  await recordStageTransition(forward.requestId, 'ACCEPTED', (req.user.userId ?? req.user.id), 'تم قبول المسؤولية عن الطلب');
+  res.json(updatedForward);
+}));
+
+app.post('/api/forwards/:id/reject', authenticateToken, authorizeRoles('SUPERVISOR'), route(async (req, res) => {
+  const { rejectionReason } = req.body;
+  const forwardId = Number(req.params.id);
+  const forward = await prisma.forwardingRecord.findUnique({ 
+    where: { id: forwardId },
+    include: { request: true }
+  });
+  
+  if (!forward || forward.toSupervisorId !== req.user.userId) {
+    return res.status(404).json({ error: 'سجل التحويل غير موجود أو غير مصرح لك' });
+  }
+
+  const updatedForward = await prisma.forwardingRecord.update({
+    where: { id: forwardId },
+    data: {
+      status: 'REJECTED',
+      rejectedAt: new Date(),
+      rejectionReason
+    }
+  });
+
+  await prisma.notification.create({
+    data: {
+      userId: forward.fromSupervisorId,
+      title: 'تم رفض التحويل',
+      message: `تم رفض تحويل الطلب #${forward.request.referenceCode}. السبب: ${rejectionReason}`,
+      type: 'FORWARD_REJECTED',
+      requestId: forward.requestId
+    }
+  });
+
+  res.json(updatedForward);
+}));
+
+app.post('/api/forwards/:id/resolve', authenticateToken, authorizeRoles('SUPERVISOR'), route(async (req, res) => {
+  const { resolutionNote } = req.body;
+  const forwardId = Number(req.params.id);
+  const forward = await prisma.forwardingRecord.findUnique({ 
+    where: { id: forwardId },
+    include: { request: true }
+  });
+  
+  if (!forward || forward.toSupervisorId !== req.user.userId) {
+    return res.status(404).json({ error: 'سجل التحويل غير موجود أو غير مصرح لك' });
+  }
+
+  await prisma.$transaction([
+    prisma.forwardingRecord.update({
+      where: { id: forwardId },
+      data: {
+        status: 'RESOLVED',
+        resolvedAt: new Date(),
+        resolutionNote
+      }
+    }),
+    prisma.request.update({
+      where: { id: forward.requestId },
+      data: { status: 'CLOSED' }
+    }),
+    prisma.activityLog.create({
+      data: {
+        requestId: forward.requestId,
+        actorId: req.user.userId,
+        action: 'RESOLVED',
+        details: resolutionNote
+      }
+    })
+  ]);
+
+  res.json({ message: 'تم حل الطلب وإغلاقه بنجاح' });
+}));
+
+app.post('/api/forwards/:id/request-extension', authenticateToken, authorizeRoles('SUPERVISOR'), route(async (req, res) => {
+  const forwardId = Number(req.params.id);
+  const { requestedDurationMinutes, reason } = req.body;
+  if (!requestedDurationMinutes || Number(requestedDurationMinutes) <= 0) {
+    return res.status(400).json({ error: 'يرجى تحديد مدة صحيحة بالدقائق' });
+  }
+  const forward = await prisma.forwardingRecord.findUnique({ where: { id: forwardId } });
+  if (!forward) return res.status(404).json({ error: 'التحويل غير موجود' });
+
+  const updated = await prisma.forwardingRecord.update({
+    where: { id: forwardId },
+    data: {
+      requestedDurationMinutes: Number(requestedDurationMinutes),
+      timeObjectionReason: reason || null,
+      timeObjectionStatus: 'PENDING',
+    },
+  });
+  res.json(updated);
+}));
+
+app.post('/api/forwards/:id/respond-extension', authenticateToken, authorizeRoles('SYSADMIN'), route(async (req, res) => {
+  const forwardId = Number(req.params.id);
+  const { approve } = req.body;
+  const forward = await prisma.forwardingRecord.findUnique({ where: { id: forwardId } });
+  if (!forward) return res.status(404).json({ error: 'التحويل غير موجود' });
+
+  const data = approve
+    ? {
+        durationMinutes: forward.requestedDurationMinutes || forward.durationMinutes,
+        deadlineAt: new Date((forward.acceptedAt ? new Date(forward.acceptedAt) : new Date()).getTime() + (forward.requestedDurationMinutes || forward.durationMinutes) * 60000),
+        timeObjectionStatus: 'APPROVED',
+        isOverdue: false,
+      }
+    : { timeObjectionStatus: 'REJECTED' };
+
+  const updated = await prisma.forwardingRecord.update({
+    where: { id: forwardId },
+    data,
+  });
+  res.json(updated);
+}));
+
+// ===== STAGE LIFECYCLE & SUPERVISOR-STUDENT CHAT =====
+const VALID_STAGES = [
+  'SUBMITTED', 'FORWARDED', 'ACCEPTED', 'UNDER_REVIEW',
+  'IN_PROGRESS', 'WAITING_INFO', 'RESOLVED', 'CLOSED',
+];
+
+async function recordStageTransition(requestId, newStage, changedById, note = null) {
+  const now = new Date();
+  const lastStage = await prisma.requestStageHistory.findFirst({
+    where: { requestId, exitedAt: null },
+    orderBy: { enteredAt: 'desc' },
+  });
+  if (lastStage) {
+    const durationSeconds = Math.max(0, Math.floor((now.getTime() - new Date(lastStage.enteredAt).getTime()) / 1000));
+    await prisma.requestStageHistory.update({
+      where: { id: lastStage.id },
+      data: { exitedAt: now, durationSeconds },
+    });
+  }
+  return prisma.requestStageHistory.create({
+    data: { requestId, stage: newStage, changedById: changedById || null, note: note || null, enteredAt: now },
+  });
+}
+
+app.post('/api/requests/:id/stage', authenticateToken, authorizeRoles('SUPERVISOR', 'SYSADMIN'), route(async (req, res) => {
+  const requestId = Number(req.params.id);
+  const { stage, note } = req.body;
+  if (!VALID_STAGES.includes(stage)) return res.status(400).json({ error: 'حالة غير صالحة' });
+
+  const request = await prisma.request.findUnique({ where: { id: requestId } });
+  if (!request) return res.status(404).json({ error: 'الطلب غير موجود' });
+  if (req.user.role === 'SUPERVISOR' && request.responsibleSupervisorId !== (req.user.userId ?? req.user.id)) {
+    return res.status(403).json({ error: 'لا يمكنك تعديل طلب غير مسند إليك' });
+  }
+
+  await recordStageTransition(requestId, stage, (req.user.userId ?? req.user.id), note);
+  const updated = await prisma.request.update({
+    where: { id: requestId },
+    data: {
+      currentStage: stage,
+      ...(stage === 'RESOLVED' ? { status: 'RESOLVED' } : {}),
+      ...(stage === 'CLOSED' ? { status: 'CLOSED' } : {}),
+    },
+  });
+  res.json(updated);
+}));
+
+app.get('/api/requests/:id/tracking', authenticateToken, route(async (req, res) => {
+  const requestId = Number(req.params.id);
+  const request = await prisma.request.findUnique({
+    where: { id: requestId },
+    include: {
+      user: { select: { id: true, fullName: true, email: true } },
+      responsibleSupervisor: { select: { id: true, fullName: true, positionTitle: true, email: true } },
+      stageHistory: {
+        orderBy: { enteredAt: 'asc' },
+        include: { changedBy: { select: { id: true, fullName: true, positionTitle: true, role: true } } },
+      },
+    },
+  });
+  if (!request) return res.status(404).json({ error: 'الطلب غير موجود' });
+
+  const currentUserId = Number(req.user.userId ?? req.user.id);
+  const isOwner = Number(request.userId) === currentUserId;
+  const isAdmin = ['SYSADMIN', 'ADMIN'].includes(String(req.user.role || '').toUpperCase());
+  const isAssignedSup = Number(request.responsibleSupervisorId) === currentUserId || await prisma.forwardingRecord.findFirst({
+    where: { requestId, OR: [{ toSupervisorId: currentUserId }, { fromSupervisorId: currentUserId }] },
+  }).then(Boolean);
+  if (!isOwner && !isAdmin && !isAssignedSup) {
+    const hasForward = await prisma.forwardingRecord.findFirst({
+      where: { requestId, OR: [{ toSupervisorId: (req.user.userId ?? req.user.id) }, { fromSupervisorId: (req.user.userId ?? req.user.id) }] },
+    });
+    if (!hasForward) return res.status(403).json({ error: 'غير مصرح لك بالوصول لهذا الطلب' });
+  }
+
+  res.json({
+    id: request.id,
+    referenceCode: request.referenceCode,
+    details: request.details,
+    currentStage: request.currentStage,
+    responsibleAcceptedAt: request.responsibleAcceptedAt,
+    responsibleSupervisor: request.responsibleAcceptedAt ? request.responsibleSupervisor : null,
+    chatUnlocked: Boolean(request.responsibleSupervisorId && request.responsibleAcceptedAt),
+    student: request.user,
+    stageHistory: request.stageHistory,
+  });
+}));
+
+app.get('/api/requests/:id/supervisor-chat', authenticateToken, route(async (req, res) => {
+  const requestId = Number(req.params.id);
+  const request = await prisma.request.findUnique({ where: { id: requestId } });
+  if (!request) return res.status(404).json({ error: 'الطلب غير موجود' });
+
+  const currentUserId = Number(req.user.userId ?? req.user.id);
+  const isOwner = Number(request.userId) === currentUserId;
+  const isAdmin = ['SYSADMIN', 'ADMIN'].includes(String(req.user.role || '').toUpperCase());
+  const isAssignedSup = Number(request.responsibleSupervisorId) === currentUserId || await prisma.forwardingRecord.findFirst({
+    where: { requestId, OR: [{ toSupervisorId: currentUserId }, { fromSupervisorId: currentUserId }] },
+  }).then(Boolean);
+  if (!isOwner && !isAdmin && !isAssignedSup) return res.status(403).json({ error: 'غير مصرح لك بمشاهدة هذه المحادثة' });
+
+  const messages = await prisma.supervisorMessage.findMany({
+    where: { requestId },
+    orderBy: { createdAt: 'asc' },
+    include: { sender: { select: { id: true, fullName: true, positionTitle: true, role: true } } },
+  });
+  res.json(messages);
+}));
+
+app.post('/api/requests/:id/supervisor-chat', authenticateToken, route(async (req, res) => {
+  const requestId = Number(req.params.id);
+  const { body } = req.body;
+  if (!body || !body.trim()) return res.status(400).json({ error: 'نص الرسالة مطلوب' });
+
+  const request = await prisma.request.findUnique({ where: { id: requestId } });
+  if (!request) return res.status(404).json({ error: 'الطلب غير موجود' });
+  if (!request.responsibleSupervisorId || !request.responsibleAcceptedAt) {
+    return res.status(400).json({ error: 'المحادثة تتاح فقط بعد قبول المشرف المسؤول للطلب' });
+  }
+
+  const currentUserId = Number(req.user.userId ?? req.user.id);
+  const isOwner = Number(request.userId) === currentUserId;
+  const isAdmin = ['SYSADMIN', 'ADMIN'].includes(String(req.user.role || '').toUpperCase());
+  const isAssignedSup = Number(request.responsibleSupervisorId) === currentUserId || await prisma.forwardingRecord.findFirst({
+    where: { requestId, OR: [{ toSupervisorId: currentUserId }, { fromSupervisorId: currentUserId }] },
+  }).then(Boolean);
+  if (!isOwner && !isAdmin && !isAssignedSup) return res.status(403).json({ error: 'غير مصرح لك بالإرسال في هذه المحادثة' });
+
+  const msg = await prisma.supervisorMessage.create({
+    data: { requestId, senderId: (req.user.userId ?? req.user.id), senderRole: req.user.role, body: body.trim() },
+    include: { sender: { select: { id: true, fullName: true, positionTitle: true, role: true } } },
+  });
+  res.status(201).json(msg);
+}));
+
+app.post('/api/requests/:id/supervisor-chat/read', authenticateToken, route(async (req, res) => {
+  const requestId = Number(req.params.id);
+  await prisma.supervisorMessage.updateMany({
+    where: { requestId, senderId: { not: (req.user.userId ?? req.user.id) }, isRead: false },
+    data: { isRead: true, readAt: new Date() },
+  });
+  res.json({ ok: true });
+}));
+app.get('/api/forwards/mine', authenticateToken, route(async (req, res) => {
+  const forwards = await prisma.forwardingRecord.findMany({
+    where: {
+      OR: [
+        { toSupervisorId: req.user.userId },
+        { fromSupervisorId: req.user.userId }
+      ]
+    },
+    include: {
+      request: {
+        include: {
+          user: { select: { fullName: true, faculty: true } }
+        }
+      },
+      fromSupervisor: { select: { fullName: true, positionTitle: true } },
+      toSupervisor: { select: { fullName: true, positionTitle: true } }
+    },
+    orderBy: { forwardedAt: 'desc' }
+  });
+  res.json(forwards);
+}));
+
+// ==========================================
+// 6. NOTIFICATIONS & HISTORY
+// ==========================================
+
+app.get('/api/notifications', authenticateToken, route(async (req, res) => {
+  const notifications = await prisma.notification.findMany({
+    where: { userId: req.user.userId },
+    orderBy: { createdAt: 'desc' },
+    take: 50
+  });
+  res.json(notifications);
+}));
+
+app.patch('/api/notifications/:id/read', authenticateToken, route(async (req, res) => {
+  await prisma.notification.update({
+    where: { id: Number(req.params.id), userId: req.user.userId },
+    data: { isRead: true }
+  });
+  res.status(204).end();
+}));
+
+app.get('/api/requests/:id/history', authenticateToken, route(async (req, res) => {
+  const history = await prisma.activityLog.findMany({
+    where: { requestId: Number(req.params.id) },
+    include: { actor: { select: { fullName: true, positionTitle: true } } },
+    orderBy: { createdAt: 'desc' }
+  });
+  res.json(history);
+}));
+
+// ==========================================
+// 7. SLA SWEEPER (Every 60 seconds)
+// ==========================================
+
+setInterval(async () => {
+  try {
+    const now = new Date();
+    const overdueForwards = await prisma.forwardingRecord.findMany({
+      where: {
+        status: 'ACCEPTED',
+        isOverdue: false,
+        deadlineAt: { lt: now }
+      },
+      include: { request: true }
+    });
+
+    for (const f of overdueForwards) {
+      await prisma.$transaction([
+        prisma.forwardingRecord.update({
+          where: { id: f.id },
+          data: { isOverdue: true, status: 'OVERDUE' }
+        }),
+        prisma.request.update({
+          where: { id: f.requestId },
+          data: { isOverdue: true }
+        }),
+        prisma.notification.createMany({
+          data: [
+            {
+              userId: f.toSupervisorId,
+              title: 'تجاوز المهلة المحددة',
+              message: `لقد تجاوزت المهلة المحددة لحل الطلب #${f.request.referenceCode}.`,
+              type: 'OVERDUE',
+              requestId: f.requestId
+            },
+            {
+              userId: f.fromSupervisorId,
+              title: 'تجاوز المهلة المحددة للتحويل',
+              message: `تجاوز المشرف المهلة المحددة لحل الطلب المحول #${f.request.referenceCode}.`,
+              type: 'OVERDUE',
+              requestId: f.requestId
+            }
+          ]
+        })
+      ]);
+      console.log(`[SLA] Marked forward ${f.id} as OVERDUE`);
+    }
+  } catch (err) {
+    console.error('[SLA Sweeper Error]:', err);
+  }
+}, 60000);
 
 // Errors as JSON instead of an HTML page; internal details stay in the server log
 app.use((err, req, res, next) => {
